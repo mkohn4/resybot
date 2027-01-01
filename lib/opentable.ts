@@ -8,6 +8,12 @@ export class OTAuthError extends Error {
   constructor() { super("OpenTable bearer token expired — reconnect your account in settings") }
 }
 
+// OpenTable is refusing automated requests (not an expired token). Callers must
+// stop sending requests and back off. Never retry or try to work around this.
+export class OTBlockedError extends Error {
+  constructor(status: number) { super(`OpenTable is refusing the bot's requests (${status})`) }
+}
+
 function mobileHeaders(bearerToken: string) {
   return {
     "Content-Type": "application/json",
@@ -104,6 +110,7 @@ export async function findOTSlots(
   const res = await otFetch(url.toString(), { headers: mobileHeaders(bearerToken) }, 3000)
   if (!res.ok) {
     if (res.status === 401) throw new OTAuthError()
+    if ([403, 428, 429].includes(res.status)) throw new OTBlockedError(res.status)
     throw new Error(`OT findSlots failed: ${res.status}`)
   }
   const data = await res.json()
@@ -194,6 +201,7 @@ export async function bookOTSlot(
   if (!lockRes.ok) {
     const err = await lockRes.text()
     if (lockRes.status === 401) throw new OTAuthError()
+    if ([428, 429].includes(lockRes.status)) throw new OTBlockedError(lockRes.status)
     throw new Error(`OT lock failed: ${lockRes.status} — ${err}`)
   }
   const lock = await lockRes.json()
@@ -238,6 +246,7 @@ export async function bookOTSlot(
   }, 5000)
   if (!bookRes.ok) {
     if (bookRes.status === 401) throw new OTAuthError()
+    if ([428, 429].includes(bookRes.status)) throw new OTBlockedError(bookRes.status)
     const errText = await bookRes.text()
     if (bookRes.status === 409) {
       try {

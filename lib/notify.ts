@@ -88,3 +88,21 @@ export async function sendOTTokenExpired(opts: { to: string; appUrl?: string; la
     `,
   })
 }
+
+// Sent once when OpenTable starts refusing the bot's requests.
+export async function sendOTBlocked(opts: { to: string; appUrl?: string }) {
+  const appUrl = opts.appUrl ?? process.env.NEXTAUTH_URL ?? "https://resybot.vercel.app"
+  await resend().emails.send({
+    from: FROM,
+    to: opts.to,
+    subject: "⚠️ OpenTable is blocking ResyBot, watches paused",
+    html: `
+      <h2>OpenTable watches paused</h2>
+      <p>OpenTable is refusing ResyBot's requests, so it can't see or book tables there right now. A new token probably won't fix this.</p>
+      <p>ResyBot will check once a day and resume by itself if OpenTable lets it through. Scheduled OpenTable snipes will still try at their set time, but will stop if they're refused.</p>
+      <p><strong>In the meantime:</strong> set a Notify alert for these restaurants in the OpenTable app.</p>
+      <p><a href="${appUrl}/dashboard">Open ResyBot</a></p>
+      <p style="color:#888;font-size:12px">Your Resy snipes are unaffected.</p>
+    `,
+  })
+}

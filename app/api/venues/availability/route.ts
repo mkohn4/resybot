@@ -3,8 +3,8 @@ import { auth } from "@/lib/auth"
 import { prisma } from "@/lib/db"
 import { decrypt, encrypt } from "@/lib/crypto"
 import { resyLogin, findSlots } from "@/lib/resy"
-import { findOTSlots, OTAuthError } from "@/lib/opentable"
-import { clearOTTokenExpired } from "@/lib/otAuth"
+import { findOTSlots, OTAuthError, OTBlockedError } from "@/lib/opentable"
+import { flagOTBlocked, markOTWorking } from "@/lib/otAuth"
 
 // GET /api/venues/availability?venueId=123&platform=resy&date=2026-07-10&partySize=2
 // Returns the currently-bookable times for a venue/date so the UI can highlight
@@ -30,7 +30,7 @@ export async function GET(req: NextRequest) {
       if (!profile?.encryptedBearerToken) return NextResponse.json({ error: "Connect your OpenTable account first" }, { status: 400 })
       const bearerToken = decrypt(profile.encryptedBearerToken)
       const slots = await findOTSlots(venueId, date, partySize, bearerToken)
-      if (profile.bearerExpiredAt) await clearOTTokenExpired(userId).catch((e) => console.error("[otAuth] could not clear expiry flag", e))
+      await markOTWorking(profile)
       // findOTSlots already drops unavailable slots; extract unique HH:MM times
       const times = uniqueSorted(slots.map((s) => s.dateTime.split("T")[1]?.substring(0, 5)).filter(Boolean) as string[])
       return NextResponse.json({ times })
@@ -73,6 +73,10 @@ export async function GET(req: NextRequest) {
   } catch (err: unknown) {
     if (err instanceof OTAuthError) {
       return NextResponse.json({ error: "Your OpenTable token expired — reconnect your account" }, { status: 401 })
+    }
+    if (err instanceof OTBlockedError) {
+      await flagOTBlocked(userId, session.user.email ?? null)
+      return NextResponse.json({ error: "OpenTable is blocking the bot right now. Check the OpenTable app instead." }, { status: 503 })
     }
     const error = err instanceof Error ? err.message : String(err)
     console.error("[availability] error", { venueId, platform, error })
