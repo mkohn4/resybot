@@ -24,6 +24,7 @@ export default async function DashboardPage() {
       hasCredentials={!!credential}
       hasOTProfile={!!otProfile}
       otTokenExpired={!!otProfile?.bearerExpiredAt}
+      otBlocked={!!otProfile?.blockedUntil}
     />
   )
 }

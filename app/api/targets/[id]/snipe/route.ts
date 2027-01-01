@@ -3,9 +3,9 @@ import { auth } from "@/lib/auth"
 import { prisma } from "@/lib/db"
 import { decrypt, encrypt } from "@/lib/crypto"
 import { resyLogin, findSlots, pickBestSlot, bookSlot } from "@/lib/resy"
-import { findOTSlots, pickBestOTSlot, bookOTSlot, OTOverlapError, OTAuthError } from "@/lib/opentable"
+import { findOTSlots, pickBestOTSlot, bookOTSlot, OTOverlapError, OTAuthError, OTBlockedError } from "@/lib/opentable"
 import { sendBookingSuccess, sendBookingFailed } from "@/lib/notify"
-import { flagOTTokenExpired, clearOTTokenExpired } from "@/lib/otAuth"
+import { flagOTTokenExpired, flagOTBlocked, markOTWorking } from "@/lib/otAuth"
 
 // A scheduled snipe about to fire belongs to the cron (it claims targets up to 65s
 // early), so Try Now stays out of its way inside this window.
@@ -170,7 +170,7 @@ async function handleOTSnipe({ id, target, dateStr, missState, userId }: {
 
   try {
     const slots = await findOTSlots(target.venueId, dateStr, target.partySize, bearerToken)
-    if (profile.bearerExpiredAt) await clearOTTokenExpired(userId).catch((e) => console.error("[otAuth] could not clear expiry flag", e))
+    await markOTWorking(profile)
     const skipSlots = new Set<string>()
     const guestInfo = {
       firstName: profile.firstName,
@@ -221,6 +221,11 @@ async function handleOTSnipe({ id, target, dateStr, missState, userId }: {
       await prisma.snipeAttempt.create({ data: { targetId: id, success: false, error: err.message } })
       await flagOTTokenExpired(userId, target.notificationEmail)
       return NextResponse.json({ success: false, message: err.message, code: "ot_token_expired" }, { status: 401 })
+    }
+    if (err instanceof OTBlockedError) {
+      await prisma.snipeAttempt.create({ data: { targetId: id, success: false, error: err.message } })
+      await flagOTBlocked(userId, target.notificationEmail)
+      return NextResponse.json({ success: false, message: "OpenTable is blocking the bot right now. Try the OpenTable app.", code: "ot_blocked" }, { status: 503 })
     }
     const error = err instanceof Error ? err.message : String(err)
     console.error("[snipe/ot] booking error", { targetId: id, error })

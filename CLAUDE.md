@@ -69,6 +69,12 @@ Auth: Bearer token extracted from iOS app via Proxyman HAR capture (no client_id
 
 **Token-expiry detection + alert:** OT calls retry a `401` once (`otFetch` in `lib/opentable.ts`) before throwing `OTAuthError`. Then `flagOTTokenExpired(userId, email)` in `lib/otAuth.ts` sets `OTGuestProfile.bearerExpiredAt` and emails the user (`sendOTTokenExpired`) — deduped by a conditional `updateMany(where: { bearerExpiredAt: null })`, and at most one email per day per token (`bearerAlertedAt`). Expired OT targets are NOT marked FAILED — they stay alive and resume once the user reconnects (expiry isn't the target's fault). The dashboard shows a red "OpenTable disconnected — reconnect" banner (`otTokenExpired` prop). The flag is cleared when a fresh token is stored, or when a later call with the saved token succeeds (`clearOTTokenExpired` — the 401 was a false alarm). `bearerSavedAt` records when the token was pasted and `lastTokenDays` how long the previous one lasted; both show in the OT modal.
 
+**Block detection + backoff:** `403`/`428`/`429` on availability, or `428`/`429` on lock/book, throws `OTBlockedError`: OpenTable is refusing automated requests, which is NOT token expiry. The request isn't retried. `flagOTBlocked` sets `OTGuestProfile.blockedUntil` to 24h ahead (the cron skips that user's OT watches until then, then checks again) and emails once per blocked stretch (`blockedAlertedAt`). Scheduled OT snipes still try at their time but stop at the first refusal. Any successful call clears both fields via `markOTWorking`. Do not add workarounds for the block.
+
+## Row Level Security
+
+RLS is enabled on every `public` table with no policies (Jan 2027), so Supabase's public API can't read them. The app connects as `postgres`, which bypasses RLS. `prisma db push` does NOT enable it on new tables: run `ALTER TABLE "public"."NewTable" ENABLE ROW LEVEL SECURITY;` whenever you add one.
+
 ## Community release notes
 
 Shared, user-editable layer on top of the static curated list in `lib/restaurants.ts`. Stored in the `VenueReleaseNote` table, keyed by **normalized name + platform** (`venueNameKey()` — lowercased, whitespace-collapsed) so notes survive Resy venueId churn. Any signed-in user can add/edit a note from the **Add Target modal** (the blue "Release info" box → "Add note"/"Edit").
@@ -130,7 +136,7 @@ Platform:     RESY | OPENTABLE
 | `lib/crypto.ts` | AES-256-GCM encrypt/decrypt |
 | `lib/restaurants.ts` | 27 curated NYC restaurants + `suggestSnipeTime()`. Includes `platform` field — Don Angie is OT-only |
 | `lib/notify.ts` | Lazy Resend email notifications — incl. `sendOTTokenExpired` |
-| `lib/otAuth.ts` | `flagOTTokenExpired` / `clearOTTokenExpired` — set or clear `OTGuestProfile.bearerExpiredAt`; emails on expiry |
+| `lib/otAuth.ts` | `flagOTTokenExpired` / `clearOTTokenExpired` — set or clear `OTGuestProfile.bearerExpiredAt`; emails on expiry. `flagOTBlocked` / `markOTWorking` — pause on a block, clear on success |
 | `lib/auth.ts` | NextAuth v5 config |
 | `app/api/cron/snipe/route.ts` | Cron handler — processes SNIPE + WATCH targets for both platforms, auto-fallback |
 | `app/api/targets/[id]/snipe/route.ts` | On-demand immediate snipe with auto-fallback (Resy + OT) |

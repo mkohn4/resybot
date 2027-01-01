@@ -34,9 +34,10 @@ type Props = {
   hasCredentials: boolean
   hasOTProfile: boolean
   otTokenExpired: boolean
+  otBlocked: boolean
 }
 
-export function DashboardClient({ user, initialTargets, hasCredentials, hasOTProfile, otTokenExpired }: Props) {
+export function DashboardClient({ user, initialTargets, hasCredentials, hasOTProfile, otTokenExpired, otBlocked }: Props) {
   const [targets, setTargets] = useState<Target[]>(initialTargets)
   const [showAddModal, setShowAddModal] = useState(false)
   const [showCredModal, setShowCredModal] = useState(!hasCredentials)
@@ -158,6 +159,13 @@ export function DashboardClient({ user, initialTargets, hasCredentials, hasOTPro
 
       <main className="max-w-5xl mx-auto px-4 py-8">
         {/* OpenTable token expired — snipes/watches paused until reconnected */}
+        {otBlocked && !otExpired && (
+          <div className="mb-6 bg-amber-500/10 border border-amber-500/40 rounded-xl p-4">
+            <p className="text-amber-400 font-medium text-sm">OpenTable is blocking the bot, so OpenTable watches are paused</p>
+            <p className="text-amber-400/70 text-xs mt-0.5">ResyBot checks once a day and resumes by itself if it can. Until then, set Notify alerts in the OpenTable app. Resy isn&apos;t affected.</p>
+          </div>
+        )}
+
         {otExpired && (
           <div className="mb-6 bg-red-500/10 border border-red-500/40 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
             <div>

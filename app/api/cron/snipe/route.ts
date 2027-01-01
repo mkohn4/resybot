@@ -2,9 +2,9 @@ import { NextRequest, NextResponse } from "next/server"
 import { prisma } from "@/lib/db"
 import { decrypt, encrypt } from "@/lib/crypto"
 import { resyLogin, findSlots, pickBestSlot, bookSlot } from "@/lib/resy"
-import { findOTSlots, pickBestOTSlot, bookOTSlot, OTOverlapError, OTAuthError } from "@/lib/opentable"
+import { findOTSlots, pickBestOTSlot, bookOTSlot, OTOverlapError, OTAuthError, OTBlockedError } from "@/lib/opentable"
 import { sendBookingSuccess, sendBookingFailed } from "@/lib/notify"
-import { flagOTTokenExpired, clearOTTokenExpired } from "@/lib/otAuth"
+import { flagOTTokenExpired, flagOTBlocked, markOTWorking } from "@/lib/otAuth"
 
 // Worst case: ~55s pre-warm sleep + ~30s polling window. Set generously
 // above that so Vercel never kills the function mid-snipe.
@@ -86,7 +86,11 @@ export async function GET(req: NextRequest) {
         resyCredential: credsByUserId[t.userId] ?? null,
         otGuestProfile: otProfilesByUserId[t.userId] ?? null,
       },
-    }))
+    })).filter((t) => {
+      // OpenTable watches sit out while OpenTable is refusing our requests
+      const blockedUntil = t.user.otGuestProfile?.blockedUntil
+      return !(t.platform === "OPENTABLE" && t.mode === "WATCH" && blockedUntil && blockedUntil > now)
+    })
 
     // Auto-expire WATCH targets whose effective end has passed (dateEnd for a
     // range watch, else the single date)
@@ -133,7 +137,7 @@ export async function GET(req: NextRequest) {
       result: r.status === "fulfilled" ? r.value : { error: String((r as PromiseRejectedResult).reason) },
     }))
 
-    return NextResponse.json({ processed: targets.length, summary })
+    return NextResponse.json({ processed: targetsWithCreds.length, summary })
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err)
     console.error("Cron handler error:", message)
@@ -171,7 +175,10 @@ export type TargetRow = {
       cardLast4: string
       gpid: string
       customerId: string
+      userId: string
       bearerExpiredAt: Date | null
+      blockedUntil: Date | null
+      blockedAlertedAt: Date | null
     } | null
   }
 }
@@ -352,7 +359,7 @@ async function processOTTarget(target: TargetRow) {
     const bearerToken = decrypt(profile.encryptedBearerToken)
     const guestEmail = target.notificationEmail ?? ""
     const skipSlots = new Set<string>()
-    let flaggedExpired = !!profile.bearerExpiredAt
+    let markedWorking = false
     let lastSeen = ""  // diagnostic: times the API returned on the last check
 
     const finalizeOTBook = async (day: string, slot: string) => {
@@ -369,13 +376,13 @@ async function processOTTarget(target: TargetRow) {
 
     // Check one day: find slots, book the best matching preferred time. Returns
     // the booked slot string, or null if nothing matched this day. Throws on
-    // OTAuthError so the outer handler flags the expired token.
+    // OTAuthError/OTBlockedError so the outer handler stops and flags the profile.
     const checkOTDay = async (day: string): Promise<string | null> => {
       const slots = await findOTSlots(target.venueId, day, target.partySize, bearerToken)
-      if (flaggedExpired) {
-        // The token works, so the earlier 401 was a false alarm
-        flaggedExpired = false
-        await clearOTTokenExpired(target.userId).catch((e) => console.error("[otAuth] could not clear expiry flag", e))
+      if (!markedWorking) {
+        // OpenTable answered, so clear any earlier expiry or block status
+        markedWorking = true
+        await markOTWorking(profile)
       }
       lastSeen = summarizeTimes(slots.map((s) => s.dateTime.split("T")[1]?.substring(0, 5) ?? "").filter(Boolean))
       const best = pickBestOTSlot(slots, target.preferredTimes, skipSlots)
@@ -410,7 +417,7 @@ async function processOTTarget(target: TargetRow) {
           const slot = await checkOTDay(day)
           if (slot) { await finalizeOTBook(day, slot); return { success: true, slot } }
         } catch (err: unknown) {
-          if (err instanceof OTAuthError) throw err
+          if (err instanceof OTAuthError || err instanceof OTBlockedError) throw err
           lastError = err instanceof Error ? err.message : String(err)
         }
       }
@@ -424,7 +431,7 @@ async function processOTTarget(target: TargetRow) {
         const slot = await checkOTDay(dateStr)
         if (slot) { await finalizeOTBook(dateStr, slot); return { success: true, slot } }
       } catch (err: unknown) {
-        if (err instanceof OTAuthError) throw err
+        if (err instanceof OTAuthError || err instanceof OTBlockedError) throw err
         lastError = err instanceof Error ? err.message : String(err)
       }
       await new Promise((r) => setTimeout(r, 500))
@@ -446,6 +453,15 @@ async function processOTTarget(target: TargetRow) {
       })
       await flagOTTokenExpired(target.userId, target.notificationEmail)
       return { success: false, error: "auth_expired" }
+    }
+    if (err instanceof OTBlockedError) {
+      // Stop right away rather than polling on. A missed snipe becomes a (paused) watch.
+      await flagOTBlocked(target.userId, target.notificationEmail)
+      if (!isWatch) return fallbackOrFail(target, err.message)
+      await prisma.snipeAttempt.create({
+        data: { targetId: target.id, success: false, error: err.message },
+      })
+      return { success: false, error: "blocked" }
     }
     throw err
   }

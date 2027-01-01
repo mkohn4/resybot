@@ -1,5 +1,5 @@
 import { prisma } from "@/lib/db"
-import { sendOTTokenExpired } from "@/lib/notify"
+import { sendOTBlocked, sendOTTokenExpired } from "@/lib/notify"
 
 const DAY_MS = 24 * 60 * 60 * 1000
 
@@ -45,4 +45,45 @@ export async function clearOTTokenExpired(userId: string) {
     data: { bearerExpiredAt: null },
   })
   if (res.count > 0) console.log("[otAuth] token works again, cleared expiry flag", { userId })
+}
+
+// How long OpenTable watches stay paused after a block before one more check.
+export const OT_BLOCK_PAUSE_MS = DAY_MS
+
+// Called on OTBlockedError. Pauses the user's OpenTable watches for a day and emails
+// them once per blocked stretch (blockedAlertedAt resets when OpenTable works again).
+export async function flagOTBlocked(userId: string, notificationEmail: string | null) {
+  const now = new Date()
+  await prisma.oTGuestProfile.updateMany({
+    where: { userId },
+    data: { blockedUntil: new Date(now.getTime() + OT_BLOCK_PAUSE_MS) },
+  })
+  const alert = await prisma.oTGuestProfile.updateMany({
+    where: { userId, blockedAlertedAt: null },
+    data: { blockedAlertedAt: now },
+  })
+  if (alert.count === 0) return // already told them
+  console.error("[otAuth] OpenTable is blocking requests, watches paused", { userId })
+  if (!notificationEmail) return
+  await sendOTBlocked({ to: notificationEmail }).catch((e) => console.error("[otAuth] block email send failed", e))
+}
+
+// Call after any successful OpenTable request with the saved token.
+export async function markOTWorking(profile: {
+  userId: string
+  bearerExpiredAt: Date | null
+  blockedUntil: Date | null
+  blockedAlertedAt: Date | null
+}) {
+  try {
+    if (profile.bearerExpiredAt) await clearOTTokenExpired(profile.userId)
+    if (profile.blockedUntil || profile.blockedAlertedAt) {
+      await prisma.oTGuestProfile.updateMany({
+        where: { userId: profile.userId },
+        data: { blockedUntil: null, blockedAlertedAt: null },
+      })
+    }
+  } catch (e) {
+    console.error("[otAuth] could not clear OpenTable status", e)
+  }
 }
