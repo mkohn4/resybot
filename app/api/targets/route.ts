@@ -21,7 +21,7 @@ export async function POST(req: NextRequest) {
   if (!session?.user?.id) return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
 
   const body = await req.json()
-  const { venueId, venueName, neighborhood, cuisine, date, dateEnd, partySize, preferredTimes, snipeAt, notificationEmail, mode, platform } = body
+  const { venueId, venueName, neighborhood, cuisine, date, dateEnd, partySize, preferredTimes, snipeAt, mode, platform } = body
 
   if (!venueId || !venueName || !date || !snipeAt) {
     return NextResponse.json({ error: "Missing required fields" }, { status: 400 })
@@ -108,7 +108,7 @@ export async function POST(req: NextRequest) {
       snipeAt: snipeAtObj,
       mode: isWatch ? "WATCH" : "SNIPE",
       status: isWatch ? "WATCHING" : "PENDING",
-      notificationEmail: notificationEmail ?? session.user.email,
+      notificationEmail: session.user.email, // always the account owner, never client-supplied
     },
   })
 

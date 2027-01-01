@@ -69,7 +69,7 @@ export function TargetCard({
   const [deleting, setDeleting] = useState(false)
   const [sniping, setSniping] = useState(false)
   const [stopping, setStopping] = useState(false)
-  const [snipeResult, setSnipeResult] = useState<{ success: boolean; message?: string; slot?: string; fallbackToWatch?: boolean } | null>(null)
+  const [snipeResult, setSnipeResult] = useState<{ success: boolean; message?: string; slot?: string; error?: string; fallbackToWatch?: boolean; stillScheduled?: boolean } | null>(null)
 
   const [editing, setEditing] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -313,7 +313,9 @@ export function TargetCard({
             ? `Booked! ${snipeResult.slot ? (() => { const t = (snipeResult.slot!.split("T")[1] ?? snipeResult.slot!.split(" ")[1] ?? "").substring(0,5); const [h,m] = t.split(":").map(Number); return isNaN(h)||isNaN(m) ? "" : `${h===0?12:h>12?h-12:h}:${m.toString().padStart(2,"0")}${h>=12?"pm":"am"}` })() : ""}`
             : snipeResult.fallbackToWatch
             ? "No slots now — switched to Watch mode for cancellations"
-            : `No slots available: ${snipeResult.message}`
+            : snipeResult.stillScheduled
+            ? "No slots now — your scheduled snipe is still set"
+            : snipeResult.message ?? snipeResult.error ?? "Request failed"
           }
         </div>
       )}

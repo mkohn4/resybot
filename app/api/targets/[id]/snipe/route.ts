@@ -5,7 +5,34 @@ import { decrypt, encrypt } from "@/lib/crypto"
 import { resyLogin, findSlots, pickBestSlot, bookSlot } from "@/lib/resy"
 import { findOTSlots, pickBestOTSlot, bookOTSlot, OTOverlapError, OTAuthError } from "@/lib/opentable"
 import { sendBookingSuccess, sendBookingFailed } from "@/lib/notify"
-import { flagOTTokenExpired } from "@/lib/otAuth"
+import { flagOTTokenExpired, clearOTTokenExpired } from "@/lib/otAuth"
+
+// A scheduled snipe about to fire belongs to the cron (it claims targets up to 65s
+// early), so Try Now stays out of its way inside this window.
+const SNIPE_LOCKOUT_MS = 90_000
+
+// Where a target goes when an on-demand attempt doesn't book. A scheduled snipe whose
+// time hasn't come yet goes back to PENDING so it still fires at the drop.
+type MissState = { status: "PENDING" | "WATCHING" | "FAILED"; mode?: "WATCH" }
+
+// Release our SNIPING claim. Conditional, so it never overwrites a cancellation
+// made while the attempt was running.
+async function releaseTarget(id: string, missState: MissState) {
+  await prisma.reservationTarget.updateMany({ where: { id, status: "SNIPING" }, data: missState })
+}
+
+function missResponse(missState: MissState) {
+  const message =
+    missState.status === "PENDING" ? "No slots right now — your scheduled snipe is still set"
+    : missState.status === "WATCHING" ? "No slots right now — switched to Watch mode"
+    : "No matching slots available right now"
+  return NextResponse.json({
+    success: false,
+    fallbackToWatch: missState.status === "WATCHING",
+    stillScheduled: missState.status === "PENDING",
+    message,
+  })
+}
 
 export async function POST(
   _req: NextRequest,
@@ -24,6 +51,15 @@ export async function POST(
   const dateStr = target.date.toISOString().split("T")[0]
   const stillFuture = new Date(target.date) > new Date()
 
+  const msToSnipe = target.snipeAt.getTime() - Date.now()
+  const isScheduled = target.mode === "SNIPE" && target.status === "PENDING" && msToSnipe > 0
+  if (isScheduled && msToSnipe < SNIPE_LOCKOUT_MS) {
+    return NextResponse.json({ error: "Your scheduled snipe is about to run" }, { status: 409 })
+  }
+  const missState: MissState = isScheduled ? { status: "PENDING" }
+    : stillFuture ? { status: "WATCHING", mode: "WATCH" }
+    : { status: "FAILED" }
+
   // Atomic claim: only proceed if we successfully transition to SNIPING
   // Prevents concurrent cron + on-demand from double-booking the same target
   const claimed = await prisma.reservationTarget.updateMany({
@@ -35,17 +71,26 @@ export async function POST(
   }
 
   // Route to correct platform handler
-  if (target.platform === "OPENTABLE") {
-    return handleOTSnipe({ id, target, dateStr, stillFuture, userId: session.user.id })
+  // Only ever email the account owner, whatever address an older row holds
+  const args = { id, target: { ...target, notificationEmail: session.user.email ?? null }, dateStr, missState, userId: session.user.id }
+  try {
+    return await (target.platform === "OPENTABLE" ? handleOTSnipe(args) : handleResySnipe(args))
+  } catch (err: unknown) {
+    const error = err instanceof Error ? err.message : String(err)
+    console.error("[snipe] unexpected error", { targetId: id, error })
+    return NextResponse.json({ success: false, message: error }, { status: 500 })
+  } finally {
+    // Covers every exit that didn't book (missing credentials, failed login,
+    // expired token) so a target is never left stuck in SNIPING. No-op otherwise.
+    await releaseTarget(id, missState)
   }
-  return handleResySnipe({ id, target, dateStr, stillFuture, userId: session.user.id })
 }
 
-async function handleResySnipe({ id, target, dateStr, stillFuture, userId }: {
+async function handleResySnipe({ id, target, dateStr, missState, userId }: {
   id: string
   target: { venueId: number; partySize: number; preferredTimes: string[]; notificationEmail: string | null; venueName: string; date: Date }
   dateStr: string
-  stillFuture: boolean
+  missState: MissState
   userId: string
 }) {
   const cred = await prisma.resyCredential.findUnique({ where: { userId } })
@@ -79,16 +124,9 @@ async function handleResySnipe({ id, target, dateStr, stillFuture, userId }: {
     const best = pickBestSlot(slots, target.preferredTimes, dateStr)
 
     if (!best) {
-      await prisma.reservationTarget.update({
-        where: { id },
-        data: stillFuture ? { status: "WATCHING", mode: "WATCH" } : { status: "FAILED" },
-      })
+      await releaseTarget(id, missState)
       await prisma.snipeAttempt.create({ data: { targetId: id, success: false, error: "No matching slots available right now" } })
-      return NextResponse.json({
-        success: false,
-        fallbackToWatch: stillFuture,
-        message: stillFuture ? "No slots right now — switched to Watch mode" : "No matching slots available right now",
-      })
+      return missResponse(missState)
     }
 
     await bookSlot(authToken, paymentMethodId, best.config.token, dateStr, target.partySize)
@@ -104,7 +142,7 @@ async function handleResySnipe({ id, target, dateStr, stillFuture, userId }: {
   } catch (err: unknown) {
     const error = err instanceof Error ? err.message : String(err)
     console.error("[snipe/resy] booking error", { targetId: id, error })
-    await prisma.reservationTarget.update({ where: { id }, data: stillFuture ? { status: "WATCHING", mode: "WATCH" } : { status: "FAILED" } })
+    await releaseTarget(id, missState)
     await prisma.snipeAttempt.create({ data: { targetId: id, success: false, error } })
     if (target.notificationEmail) {
       await sendBookingFailed({ to: target.notificationEmail, restaurantName: target.venueName, date: dateStr, error, platform: "RESY" }).catch((e) => console.error("[notify] email send failed", e))
@@ -113,11 +151,11 @@ async function handleResySnipe({ id, target, dateStr, stillFuture, userId }: {
   }
 }
 
-async function handleOTSnipe({ id, target, dateStr, stillFuture, userId }: {
+async function handleOTSnipe({ id, target, dateStr, missState, userId }: {
   id: string
   target: { venueId: number; partySize: number; preferredTimes: string[]; notificationEmail: string | null; venueName: string; date: Date }
   dateStr: string
-  stillFuture: boolean
+  missState: MissState
   userId: string
 }) {
   const profile = await prisma.oTGuestProfile.findUnique({ where: { userId } })
@@ -132,6 +170,7 @@ async function handleOTSnipe({ id, target, dateStr, stillFuture, userId }: {
 
   try {
     const slots = await findOTSlots(target.venueId, dateStr, target.partySize, bearerToken)
+    if (profile.bearerExpiredAt) await clearOTTokenExpired(userId).catch((e) => console.error("[otAuth] could not clear expiry flag", e))
     const skipSlots = new Set<string>()
     const guestInfo = {
       firstName: profile.firstName,
@@ -160,16 +199,9 @@ async function handleOTSnipe({ id, target, dateStr, stillFuture, userId }: {
     }
 
     if (!best) {
-      await prisma.reservationTarget.update({
-        where: { id },
-        data: stillFuture ? { status: "WATCHING", mode: "WATCH" } : { status: "FAILED" },
-      })
+      await releaseTarget(id, missState)
       await prisma.snipeAttempt.create({ data: { targetId: id, success: false, error: "No matching slots available right now" } })
-      return NextResponse.json({
-        success: false,
-        fallbackToWatch: stillFuture,
-        message: stillFuture ? "No slots right now — switched to Watch mode" : "No matching slots available right now",
-      })
+      return missResponse(missState)
     }
 
     const slot = best.dateTime
@@ -182,7 +214,6 @@ async function handleOTSnipe({ id, target, dateStr, stillFuture, userId }: {
     }
     return NextResponse.json({ success: true, slot, time })
   } catch (err: unknown) {
-    // Expired bearer token — mark FAILED and tell the user to reconnect
     if (err instanceof OTAuthError) {
       console.error("[snipe/ot] auth error — token expired", { targetId: id, userId })
       // Leave the target as-is (don't mark FAILED — expiry isn't the target's
@@ -193,7 +224,7 @@ async function handleOTSnipe({ id, target, dateStr, stillFuture, userId }: {
     }
     const error = err instanceof Error ? err.message : String(err)
     console.error("[snipe/ot] booking error", { targetId: id, error })
-    await prisma.reservationTarget.update({ where: { id }, data: stillFuture ? { status: "WATCHING", mode: "WATCH" } : { status: "FAILED" } })
+    await releaseTarget(id, missState)
     await prisma.snipeAttempt.create({ data: { targetId: id, success: false, error } })
     if (target.notificationEmail) {
       await sendBookingFailed({ to: target.notificationEmail, restaurantName: target.venueName, date: dateStr, error, platform: "OPENTABLE" }).catch((e) => console.error("[notify] email send failed", e))

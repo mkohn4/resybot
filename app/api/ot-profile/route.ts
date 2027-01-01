@@ -3,6 +3,7 @@ import { auth } from "@/lib/auth"
 import { prisma } from "@/lib/db"
 import { encrypt, decrypt } from "@/lib/crypto"
 import { fetchOTUserProfile } from "@/lib/opentable"
+import { tokenAgeDays } from "@/lib/otAuth"
 
 export async function GET() {
   const session = await auth()
@@ -19,6 +20,9 @@ export async function GET() {
       gpid: profile.gpid,
       customerId: profile.customerId,
       cardLast4: profile.cardLast4,
+      tokenSavedAt: profile.bearerSavedAt,
+      tokenExpiredAt: profile.bearerExpiredAt,
+      lastTokenDays: profile.lastTokenDays,
     },
   })
 }
@@ -44,6 +48,11 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Invalid bearer token — could not retrieve profile" }, { status: 400 })
   }
 
+  // If the token being replaced had expired, remember how long it lasted
+  const previous = await prisma.oTGuestProfile.findUnique({ where: { userId: session.user.id } })
+  const lastedDays = previous?.bearerExpiredAt ? tokenAgeDays(previous.bearerSavedAt, previous.bearerExpiredAt) : null
+  const now = new Date()
+
   const profile = await prisma.oTGuestProfile.upsert({
     where: { userId: session.user.id },
     update: {
@@ -56,6 +65,9 @@ export async function POST(req: NextRequest) {
       gpid: otUser.gpid,
       customerId: otUser.customerId,
       bearerExpiredAt: null, // fresh token — clear any prior expiry flag
+      bearerAlertedAt: null,
+      bearerSavedAt: now,
+      ...(lastedDays !== null && { lastTokenDays: lastedDays }),
     },
     create: {
       userId: session.user.id,
@@ -67,6 +79,7 @@ export async function POST(req: NextRequest) {
       cardLast4: otUser.cardLast4,
       gpid: otUser.gpid,
       customerId: otUser.customerId,
+      bearerSavedAt: now,
     },
   })
 

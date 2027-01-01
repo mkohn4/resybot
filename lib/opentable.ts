@@ -16,6 +16,19 @@ function mobileHeaders(bearerToken: string) {
   }
 }
 
+// OT occasionally answers 401 for a token that is still good. Confirm with one
+// retry before callers treat it as expired. A 401 means the request was rejected
+// before being processed, so repeating it is safe even for lock/book. Timeouts and
+// every other status are NOT retried. Each attempt gets its own timeout.
+const AUTH_RETRY_DELAY_MS = 400
+async function otFetch(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const attempt = () => fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) })
+  const res = await attempt()
+  if (res.status !== 401) return res
+  await new Promise((r) => setTimeout(r, AUTH_RETRY_DELAY_MS))
+  return attempt()
+}
+
 export type OTSlot = {
   dateTime: string   // "2026-06-28T20:00"
   slotHash: string
@@ -88,7 +101,7 @@ export async function findOTSlots(
   url.searchParams.set("requestTicket", "true")
   url.searchParams.set("stats", "numBooked")
 
-  const res = await fetch(url.toString(), { headers: mobileHeaders(bearerToken), signal: AbortSignal.timeout(3000) })
+  const res = await otFetch(url.toString(), { headers: mobileHeaders(bearerToken) }, 3000)
   if (!res.ok) {
     if (res.status === 401) throw new OTAuthError()
     throw new Error(`OT findSlots failed: ${res.status}`)
@@ -173,12 +186,11 @@ export async function bookOTSlot(
     lockBody.creditCardPolicyType = slot.creditCardPolicyType
   }
 
-  const lockRes = await fetch(`${MOBILE_BASE}/api/v1/reservation/${restaurantId}/lock`, {
+  const lockRes = await otFetch(`${MOBILE_BASE}/api/v1/reservation/${restaurantId}/lock`, {
     method: "POST",
     headers: mobileHeaders(bearerToken),
     body: JSON.stringify(lockBody),
-    signal: AbortSignal.timeout(5000),
-  })
+  }, 5000)
   if (!lockRes.ok) {
     const err = await lockRes.text()
     if (lockRes.status === 401) throw new OTAuthError()
@@ -219,13 +231,13 @@ export async function bookOTSlot(
     }
   }
 
-  const bookRes = await fetch(`${MOBILE_BASE}/api/v3/reservation/${restaurantId}`, {
+  const bookRes = await otFetch(`${MOBILE_BASE}/api/v3/reservation/${restaurantId}`, {
     method: "POST",
     headers: mobileHeaders(bearerToken),
     body: JSON.stringify(bookBody),
-    signal: AbortSignal.timeout(5000),
-  })
+  }, 5000)
   if (!bookRes.ok) {
+    if (bookRes.status === 401) throw new OTAuthError()
     const errText = await bookRes.text()
     if (bookRes.status === 409) {
       try {

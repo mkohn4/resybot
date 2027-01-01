@@ -67,7 +67,7 @@ Auth: Bearer token extracted from iOS app via Proxyman HAR capture (no client_id
 
 **Bearer token expiry:** Unknown — likely long-lived (weeks/months). The token is a static credential minted at OT-app login; there is NO refresh/login endpoint to automate against (OT login is behind Akamai bot detection — `bm_sv` cookie + `X-OT-SessionId`), so a fresh capture is always manual. When it dies, re-capture from Proxyman and either paste into the OT modal or run `node scripts/update-ot-token.mjs <bearerToken> [email]` (mirrors the `ot-profile` POST — validates, fetches profile, encrypts, clears the expiry flag).
 
-**Token-expiry detection + alert:** On any OT `401` (`OTAuthError`), `flagOTTokenExpired(userId, email)` in `lib/otAuth.ts` sets `OTGuestProfile.bearerExpiredAt` and emails the user (`sendOTTokenExpired`) — but only ONCE per expiry, via a conditional `updateMany(where: { bearerExpiredAt: null })` so concurrent OT targets in one cron tick don't spam. Expired OT targets are NOT marked FAILED — they stay alive and resume once the user reconnects (expiry isn't the target's fault). The dashboard shows a red "OpenTable disconnected — reconnect" banner (`otTokenExpired` prop). The flag is cleared whenever a fresh token is stored (`ot-profile` POST sets `bearerExpiredAt: null`).
+**Token-expiry detection + alert:** OT calls retry a `401` once (`otFetch` in `lib/opentable.ts`) before throwing `OTAuthError`. Then `flagOTTokenExpired(userId, email)` in `lib/otAuth.ts` sets `OTGuestProfile.bearerExpiredAt` and emails the user (`sendOTTokenExpired`) — deduped by a conditional `updateMany(where: { bearerExpiredAt: null })`, and at most one email per day per token (`bearerAlertedAt`). Expired OT targets are NOT marked FAILED — they stay alive and resume once the user reconnects (expiry isn't the target's fault). The dashboard shows a red "OpenTable disconnected — reconnect" banner (`otTokenExpired` prop). The flag is cleared when a fresh token is stored, or when a later call with the saved token succeeds (`clearOTTokenExpired` — the 401 was a false alarm). `bearerSavedAt` records when the token was pasted and `lastTokenDays` how long the previous one lasted; both show in the OT modal.
 
 ## Community release notes
 
@@ -106,7 +106,11 @@ Watch targets can span a **date range** via the optional nullable `dateEnd` colu
 
 ## Auto-fallback behavior
 
-When a SNIPE target misses (no slots found in the 10s window), the cron handler automatically switches it to `mode=WATCH, status=WATCHING` if the reservation date is still in the future. Same applies to on-demand Try Now/Book Now snipes. Only marks FAILED if the reservation date has passed.
+When a SNIPE target misses (no slots found in the 10s window), the cron handler automatically switches it to `mode=WATCH, status=WATCHING` if the reservation date is still in the future. Same applies to on-demand Book Now snipes. **Try Now on a scheduled target is the exception:** if its `snipeAt` is still in the future, a miss returns it to PENDING so the scheduled snipe still fires. Try Now is refused (409) in the last 90s before `snipeAt`. Only marks FAILED if the reservation date has passed.
+
+## Notification emails
+
+Emails only ever go to the account owner's address. `notificationEmail` is set from the session at creation and re-resolved from `User.email` at send time; client-supplied addresses are ignored. All interpolated values in `lib/notify.ts` go through `esc()`.
 
 ## DB enums
 
@@ -126,7 +130,7 @@ Platform:     RESY | OPENTABLE
 | `lib/crypto.ts` | AES-256-GCM encrypt/decrypt |
 | `lib/restaurants.ts` | 27 curated NYC restaurants + `suggestSnipeTime()`. Includes `platform` field — Don Angie is OT-only |
 | `lib/notify.ts` | Lazy Resend email notifications — incl. `sendOTTokenExpired` |
-| `lib/otAuth.ts` | `flagOTTokenExpired` — flags `OTGuestProfile.bearerExpiredAt` + emails once on OT 401 |
+| `lib/otAuth.ts` | `flagOTTokenExpired` / `clearOTTokenExpired` — set or clear `OTGuestProfile.bearerExpiredAt`; emails on expiry |
 | `lib/auth.ts` | NextAuth v5 config |
 | `app/api/cron/snipe/route.ts` | Cron handler — processes SNIPE + WATCH targets for both platforms, auto-fallback |
 | `app/api/targets/[id]/snipe/route.ts` | On-demand immediate snipe with auto-fallback (Resy + OT) |

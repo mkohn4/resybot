@@ -1,6 +1,6 @@
 "use client"
 
-import { useState } from "react"
+import { useEffect, useState } from "react"
 
 export function OTProfileModal({
   onClose,
@@ -13,6 +13,29 @@ export function OTProfileModal({
   const [preview, setPreview] = useState<{ firstName: string; lastName: string; phone: string } | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState("")
+
+  const [tokenInfo, setTokenInfo] = useState("")
+
+  // Show how old the current token is, and how long the last one survived
+  useEffect(() => {
+    let cancelled = false
+    fetch("/api/ot-profile")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        const p = data?.profile
+        if (cancelled || !p) return
+        const plural = (n: number) => `${n} day${n === 1 ? "" : "s"}`
+        const parts: string[] = []
+        if (p.tokenSavedAt && !p.tokenExpiredAt) {
+          const days = Math.max(0, Math.round((Date.now() - new Date(p.tokenSavedAt).getTime()) / 86_400_000))
+          parts.push(`Current token saved ${days === 0 ? "today" : `${plural(days)} ago`}.`)
+        }
+        if (p.lastTokenDays != null) parts.push(`Your last token lasted about ${plural(p.lastTokenDays)}.`)
+        setTokenInfo(parts.join(" "))
+      })
+      .catch(() => { /* informational only */ })
+    return () => { cancelled = true }
+  }, [])
 
   async function handleSave() {
     const token = bearerToken.trim()
@@ -49,6 +72,8 @@ export function OTProfileModal({
         <p className="text-gray-500 text-xs mb-5">
           Paste your Bearer token from the OpenTable app. We&apos;ll fetch your profile automatically.
         </p>
+
+        {tokenInfo && <p className="text-gray-400 text-xs mb-4">{tokenInfo}</p>}
 
         <div className="bg-gray-800/60 rounded-xl p-4 mb-5 text-xs text-gray-400 space-y-1.5 border border-gray-700">
           <p className="font-medium text-gray-300">How to get your Bearer token:</p>

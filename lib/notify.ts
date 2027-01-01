@@ -6,6 +6,21 @@ function resend() {
   return new Resend(process.env.RESEND_API_KEY ?? "placeholder")
 }
 
+// Restaurant names and API error text are untrusted; never let them inject markup.
+function esc(value: unknown): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+}
+
+// Subjects are plain text: collapse line breaks and cap the length.
+function subjectText(value: unknown): string {
+  return String(value ?? "").replace(/\s+/g, " ").trim().slice(0, 100)
+}
+
 export async function sendBookingSuccess(opts: {
   to: string
   restaurantName: string
@@ -19,13 +34,13 @@ export async function sendBookingSuccess(opts: {
   await resend().emails.send({
     from: FROM,
     to,
-    subject: `✅ Reservation booked at ${restaurantName}!`,
+    subject: `✅ Reservation booked at ${subjectText(restaurantName)}!`,
     html: `
       <h2>Your reservation is confirmed!</h2>
-      <p><strong>Restaurant:</strong> ${restaurantName}</p>
-      <p><strong>Date:</strong> ${date}</p>
-      <p><strong>Time:</strong> ${time}</p>
-      <p><strong>Party size:</strong> ${partySize}</p>
+      <p><strong>Restaurant:</strong> ${esc(restaurantName)}</p>
+      <p><strong>Date:</strong> ${esc(date)}</p>
+      <p><strong>Time:</strong> ${esc(time)}</p>
+      <p><strong>Party size:</strong> ${esc(partySize)}</p>
       <p>Check your ${account} account for full details.</p>
     `,
   })
@@ -43,21 +58,21 @@ export async function sendBookingFailed(opts: {
   await resend().emails.send({
     from: FROM,
     to,
-    subject: `❌ Could not book ${restaurantName}`,
+    subject: `❌ Could not book ${subjectText(restaurantName)}`,
     html: `
       <h2>Reservation attempt failed</h2>
-      <p><strong>Restaurant:</strong> ${restaurantName}</p>
-      <p><strong>Date:</strong> ${date}</p>
-      <p><strong>Reason:</strong> ${error}</p>
+      <p><strong>Restaurant:</strong> ${esc(restaurantName)}</p>
+      <p><strong>Date:</strong> ${esc(date)}</p>
+      <p><strong>Reason:</strong> ${esc(error)}</p>
       <p>No slots matched your preferences. You can try again manually on ${isOT ? "OpenTable" : "Resy"}.</p>
     `,
   })
 }
 
-// Sent once when the OpenTable bearer token stops working (401).
+// Sent when the OpenTable bearer token stops working (repeated 401s).
 // Tells the user exactly what to do — recapture and paste a fresh token.
-export async function sendOTTokenExpired(opts: { to: string; appUrl?: string }) {
-  const { to } = opts
+export async function sendOTTokenExpired(opts: { to: string; appUrl?: string; lastedDays?: number | null }) {
+  const { to, lastedDays } = opts
   const appUrl = opts.appUrl ?? process.env.NEXTAUTH_URL ?? "https://resybot.vercel.app"
   await resend().emails.send({
     from: FROM,
@@ -66,9 +81,10 @@ export async function sendOTTokenExpired(opts: { to: string; appUrl?: string }) 
     html: `
       <h2>OpenTable disconnected</h2>
       <p>Your OpenTable bearer token stopped working, so ResyBot has paused all your OpenTable snipes and watches.</p>
+      ${lastedDays != null ? `<p>This token lasted about ${lastedDays} day${lastedDays === 1 ? "" : "s"}.</p>` : ""}
       <p><strong>To reconnect:</strong> capture a fresh bearer token from the OpenTable iOS app (Proxyman), then open ResyBot → account menu → <em>Connect OpenTable</em> and paste it in.</p>
       <p><a href="${appUrl}/dashboard">Open ResyBot</a></p>
-      <p style="color:#888;font-size:12px">You'll only get this email once per expiry. Your Resy snipes are unaffected.</p>
+      <p style="color:#888;font-size:12px">Your Resy snipes are unaffected.</p>
     `,
   })
 }
