@@ -4,7 +4,7 @@ import { decrypt, encrypt } from "@/lib/crypto"
 import { resyLogin, findSlots, pickBestSlot, bookSlot } from "@/lib/resy"
 import { findOTSlots, pickBestOTSlot, bookOTSlot, OTOverlapError, OTAuthError } from "@/lib/opentable"
 import { sendBookingSuccess, sendBookingFailed } from "@/lib/notify"
-import { flagOTTokenExpired } from "@/lib/otAuth"
+import { flagOTTokenExpired, clearOTTokenExpired } from "@/lib/otAuth"
 
 // Worst case: ~55s pre-warm sleep + ~30s polling window. Set generously
 // above that so Vercel never kills the function mid-snipe.
@@ -66,17 +66,22 @@ export async function GET(req: NextRequest) {
     // Fetch credentials separately — kept as flat queries (nested includes were
     // flattened for the old Neon adapter; harmless to keep on standard Postgres)
     const userIds = [...new Set(targets.map((t) => t.userId))]
-    const [credentials, otProfiles] = userIds.length > 0
+    const [credentials, otProfiles, users] = userIds.length > 0
       ? await Promise.all([
           prisma.resyCredential.findMany({ where: { userId: { in: userIds } } }),
           prisma.oTGuestProfile.findMany({ where: { userId: { in: userIds } } }),
+          prisma.user.findMany({ where: { id: { in: userIds } }, select: { id: true, email: true } }),
         ])
-      : [[], []]
+      : [[], [], []]
     const credsByUserId = Object.fromEntries(credentials.map((c) => [c.userId, c]))
     const otProfilesByUserId = Object.fromEntries(otProfiles.map((p) => [p.userId, p]))
 
+    const emailByUserId = Object.fromEntries(users.map((u) => [u.id, u.email]))
+
     const targetsWithCreds = targets.map((t) => ({
       ...t,
+      // Only ever email the account owner, whatever address an older row holds
+      notificationEmail: emailByUserId[t.userId] ?? null,
       user: {
         resyCredential: credsByUserId[t.userId] ?? null,
         otGuestProfile: otProfilesByUserId[t.userId] ?? null,
@@ -166,6 +171,7 @@ export type TargetRow = {
       cardLast4: string
       gpid: string
       customerId: string
+      bearerExpiredAt: Date | null
     } | null
   }
 }
@@ -346,6 +352,7 @@ async function processOTTarget(target: TargetRow) {
     const bearerToken = decrypt(profile.encryptedBearerToken)
     const guestEmail = target.notificationEmail ?? ""
     const skipSlots = new Set<string>()
+    let flaggedExpired = !!profile.bearerExpiredAt
     let lastSeen = ""  // diagnostic: times the API returned on the last check
 
     const finalizeOTBook = async (day: string, slot: string) => {
@@ -365,6 +372,11 @@ async function processOTTarget(target: TargetRow) {
     // OTAuthError so the outer handler flags the expired token.
     const checkOTDay = async (day: string): Promise<string | null> => {
       const slots = await findOTSlots(target.venueId, day, target.partySize, bearerToken)
+      if (flaggedExpired) {
+        // The token works, so the earlier 401 was a false alarm
+        flaggedExpired = false
+        await clearOTTokenExpired(target.userId).catch((e) => console.error("[otAuth] could not clear expiry flag", e))
+      }
       lastSeen = summarizeTimes(slots.map((s) => s.dateTime.split("T")[1]?.substring(0, 5) ?? "").filter(Boolean))
       const best = pickBestOTSlot(slots, target.preferredTimes, skipSlots)
       if (!best) return null

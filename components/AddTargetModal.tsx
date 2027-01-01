@@ -39,7 +39,6 @@ export function AddTargetModal({
   const [preferredTimes, setPreferredTimes] = useState<string[]>(DEFAULT_TIMES)
   const [snipeAt, setSnipeAt] = useState("")
   const [timezone, setTimezone] = useState("America/New_York")
-  const [notificationEmail, setNotificationEmail] = useState("")
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState("")
   const [nowResult, setNowResult] = useState<{ success: boolean; message?: string; slot?: string; fallbackToWatch?: boolean } | null>(null)
@@ -268,7 +267,6 @@ export function AddTargetModal({
           snipeAt: snipeTime,
           mode: mode === "watch" ? "WATCH" : "SNIPE",
           platform: platform === "opentable" ? "OPENTABLE" : "RESY",
-          notificationEmail: notificationEmail || undefined,
         }),
       })
       const target = await res.json()
@@ -732,17 +730,7 @@ export function AddTargetModal({
           </div>
         )}
 
-        {/* Notification email */}
-        <div className="mb-5">
-          <label className="text-sm text-gray-400 mb-1.5 block">Notification Email (optional)</label>
-          <input
-            type="email"
-            value={notificationEmail}
-            onChange={(e) => setNotificationEmail(e.target.value)}
-            placeholder="Defaults to your account email"
-            className="w-full bg-gray-800 border border-gray-700 rounded-lg px-3 py-2.5 text-white placeholder-gray-500 focus:outline-none focus:border-emerald-500 text-sm"
-          />
-        </div>
+        <p className="text-gray-500 text-xs mb-5">Booking emails go to your account email.</p>
 
         {error && <p className="text-red-400 text-sm mb-4">{error}</p>}
 

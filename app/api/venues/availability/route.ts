@@ -4,6 +4,7 @@ import { prisma } from "@/lib/db"
 import { decrypt, encrypt } from "@/lib/crypto"
 import { resyLogin, findSlots } from "@/lib/resy"
 import { findOTSlots, OTAuthError } from "@/lib/opentable"
+import { clearOTTokenExpired } from "@/lib/otAuth"
 
 // GET /api/venues/availability?venueId=123&platform=resy&date=2026-07-10&partySize=2
 // Returns the currently-bookable times for a venue/date so the UI can highlight
@@ -29,6 +30,7 @@ export async function GET(req: NextRequest) {
       if (!profile?.encryptedBearerToken) return NextResponse.json({ error: "Connect your OpenTable account first" }, { status: 400 })
       const bearerToken = decrypt(profile.encryptedBearerToken)
       const slots = await findOTSlots(venueId, date, partySize, bearerToken)
+      if (profile.bearerExpiredAt) await clearOTTokenExpired(userId).catch((e) => console.error("[otAuth] could not clear expiry flag", e))
       // findOTSlots already drops unavailable slots; extract unique HH:MM times
       const times = uniqueSorted(slots.map((s) => s.dateTime.split("T")[1]?.substring(0, 5)).filter(Boolean) as string[])
       return NextResponse.json({ times })
